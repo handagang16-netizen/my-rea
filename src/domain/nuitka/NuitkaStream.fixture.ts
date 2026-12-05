@@ -189,15 +189,28 @@ export const kayPerFilePayload = (
   const withCrc = withChecksums(options);
   const parts: Buffer[] = [NUITKA_KAY_MAGIC];
   for (const member of withCrc.members) {
-    if ((member.flags ?? 0) & 0b10)
-      throw new Error("per-file fixture does not model symlink entries");
+    const nameBytes = memberNameBytes(member, withCrc.dialect);
+    // POSIX records keep the u8 flags byte; Windows records carry none.
+    const flags =
+      withCrc.dialect === "posix" ? [fixtureU8(member.flags ?? 0)] : [];
+    if ((member.flags ?? 0) & 0b10) {
+      if (withCrc.dialect !== "posix" || member.linkTarget === undefined)
+        throw new Error("per-file symlink fixture needs a POSIX target name");
+      parts.push(
+        nameBytes,
+        ...flags,
+        Buffer.concat([
+          Buffer.from(member.linkTarget, "utf8"),
+          Buffer.from([0]),
+        ]),
+      );
+      continue;
+    }
     const content = member.content ?? Buffer.alloc(0);
     const frame = zstdCompressSync(content);
     parts.push(
-      memberNameBytes(member, withCrc.dialect),
-      // POSIX records keep the u8 flags byte; Windows
-      // records carry none.
-      ...(withCrc.dialect === "posix" ? [fixtureU8(member.flags ?? 0)] : []),
+      nameBytes,
+      ...flags,
       fixtureU64(content.length),
       memberCrcBytes(member),
       fixtureU32(frame.length),

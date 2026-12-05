@@ -819,10 +819,7 @@ const hasExecutablePack = async (
   if (nuitka.status === "located" && metadataOnly === undefined) return true;
   const nuitkaStopped =
     nuitka.status === "limited" && !gatedBySize(nuitka)
-      ? new ArtifactReaderFailure(
-          "limit",
-          `Nuitka structure recognition stopped before payload evidence: ${nuitka.message}`,
-        )
+      ? probes.nuitkaLimitFailure(nuitka)
       : nuitka.status === "unsupported"
         ? unsupportedTarget(
             "extract_artifact",

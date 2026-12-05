@@ -47,6 +47,45 @@ const file = (name: string, content: string) => ({
 });
 
 describe("nuitka PE carrier locator", () => {
+  it("recognizes a caching KAX archive with a large member under the default allowance", async () => {
+    // The failed no-CRC reading skips the member content. Charging that
+    // skipped range would consume the default 64 MiB twice and lose a valid
+    // archive; the walk may charge only the fields it examines.
+    const content = Buffer.alloc(40 * 1024 * 1024, 0x41);
+    const { bytes } = peRdataCarrier(
+      kaxPayload({
+        dialect: "posix",
+        checksums: true,
+        members: [{ name: "big.bin", flags: 0, content }],
+      }),
+    );
+
+    const result = await locateNuitkaCarriers(bytes);
+
+    expect(result.status).toBe("located");
+    if (result.status !== "located") return;
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0]?.layout).toBe("kax-kay-stream");
+  });
+
+  it("bounds name scans across repeated rejected KAX sites", async () => {
+    // Every byte group starts with `KAX` and contains no NUL, so each
+    // rejected suffix walk scans the rest of the section. The shared work
+    // allowance must stop the repeats instead of scanning them for free.
+    const region = Buffer.alloc(512, 0x41);
+    for (let at = 0; at + 3 <= region.length; at += 4)
+      region.write("KAX", at, "latin1");
+    const { bytes } = peRdataCarrier(region);
+
+    const result = await locateNuitkaCarriers(bytes, {
+      metadataReadBytes: 4096,
+    });
+
+    expect(result.status).toBe("limited");
+    if (result.status !== "limited") return;
+    expect(result.parameter).toBe("artifact_limits.nuitka.metadata_read_bytes");
+  });
+
   it("locates the payload inside .rdata behind other section constants", async () => {
     const leading = Buffer.alloc(64, 0xab);
     const { bytes, payloadOffset } = peRdataCarrier(validKax(), {
@@ -288,6 +327,25 @@ describe("nuitka PE carrier locator", () => {
     expect(result.status).toBe("located");
     if (result.status !== "located") return;
     expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0]?.magic).toBe("KAY");
+  });
+
+  it("admits a KAY per-file payload carrying a POSIX symlink record", async () => {
+    // A symlink record carries only its target name after the flags byte;
+    // recognition must read the same record shape as the full reader.
+    const payload = kayPerFilePayload({
+      dialect: "posix",
+      members: [
+        { name: "link", flags: 0b10, linkTarget: "target.bin" },
+        { name: "real.bin", content: Buffer.from("data", "utf8") },
+      ],
+    });
+    const { bytes } = peRdataCarrier(payload);
+
+    const result = await locateNuitkaCarriers(bytes);
+
+    expect(result.status).toBe("located");
+    if (result.status !== "located") return;
     expect(result.candidates[0]?.magic).toBe("KAY");
   });
 

@@ -467,17 +467,51 @@ export const locateNuitkaConstantsBlob = async (
     case "fat-macho": {
       reader.account(container.tableEnd);
       let firstFailure: NuitkaConstantsBlobLocation | undefined;
-      for (const slice of container.slices) {
+      let located: NuitkaLocatedConstantsBlob | undefined;
+      const laterSliceNotes: string[] = [];
+      for (const [index, slice] of container.slices.entries()) {
         const { spans, limited } = machoAnchorSpans(image, reader, slice);
-        if (limited) return budgetUnknown();
+        if (limited) {
+          if (located !== undefined) {
+            laterSliceNotes.push(
+              `The artifact_limits.nuitka.metadata_read_bytes budget stopped examination of fat Mach-O slices after slice ${index - 1}; only the first located blob's module and constant facts are published.`,
+            );
+          } else {
+            return budgetUnknown();
+          }
+          break;
+        }
         const verdict = scanAnchorSpans(image, reader, spans);
-        if (verdict.kind === "located") return verdict;
-        // A slice whose blob boundary stayed unknown makes the image
-        // unknown; it must not fall through to "absent".
-        if (verdict.kind === "unknown") return verdict;
+        if (verdict.kind === "located") {
+          if (located === undefined) located = verdict;
+          else
+            laterSliceNotes.push(
+              `Fat Mach-O slice ${index} carries another constants blob at offset ${verdict.blobOffset}; only the first located blob is decoded, so that slice's module and constant facts are not published.`,
+            );
+          continue;
+        }
+        if (verdict.kind === "unknown") {
+          if (located === undefined) return verdict;
+          // A later slice that could not be decided never falls through to
+          // "absent"; the published facts name it as unexamined.
+          laterSliceNotes.push(
+            reader.budgetRemaining <= 0
+              ? `The artifact_limits.nuitka.metadata_read_bytes budget stopped examination of fat Mach-O slices after slice ${index - 1}; only the first located blob's module and constant facts are published.`
+              : `The constants blob boundary in fat Mach-O slice ${index} stayed unknown; that slice's module and constant facts are not published.`,
+          );
+          if (reader.budgetRemaining <= 0) break;
+          continue;
+        }
         if (verdict.kind === "format-failure" && firstFailure === undefined)
           firstFailure = verdict;
       }
+      if (located !== undefined)
+        return laterSliceNotes.length === 0
+          ? located
+          : {
+              ...located,
+              limitations: [...located.limitations, ...laterSliceNotes],
+            };
       return firstFailure ?? { kind: "absent" };
     }
     default:

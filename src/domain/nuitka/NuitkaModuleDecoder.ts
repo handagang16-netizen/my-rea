@@ -163,6 +163,10 @@ export interface NuitkaModuleDecodeLimits {
 export interface NuitkaModuleDecodeOptions {
   readonly declaredCrc32?: number;
   readonly declaredSize?: number;
+  /** The locator's protection decision. A non-open-source blob publishes no
+   * content: the decoder keeps the owning stage's uncertainty instead of
+   * reinterpreting a header the locator refused. */
+  readonly protection?: NuitkaModuleDecodeResult["protection"];
   /** The documented defaults apply when absent. */
   readonly limits?: NuitkaModuleDecodeLimits;
   /** Bytes the caller already retained under `representation_bytes`, such
@@ -595,6 +599,17 @@ export const decodeNuitkaConstantsBlob = async (
   const declaredSizeMatches =
     options?.declaredSize === undefined || options.declaredSize === blob.length;
 
+  // The locator owns the protection decision: a commercial marker is never
+  // published even before the CRC branch runs.
+  if (options?.protection === "commercial-data-hiding")
+    return unknownResult(
+      [
+        "The constants blob locator identified a commercial data-hiding marker; the content is never published or decrypted.",
+      ],
+      "commercial-data-hiding",
+      crcStatus,
+    );
+
   if (crcStatus === "mismatch") {
     if (
       !firstChunkNameReadable(blob) &&
@@ -615,6 +630,18 @@ export const decodeNuitkaConstantsBlob = async (
       crcStatus,
     );
   }
+
+  // The locator owns the protection decision: a header whose declared size
+  // contradicts the resource body keeps protection unknown even though the
+  // CRC matches, so its chunk bytes are never published as open-source.
+  if (options?.protection === "unknown")
+    return unknownResult(
+      [
+        "The constants blob locator could not confirm the blob's protection state; no module or constant content is published.",
+      ],
+      "unknown",
+      crcStatus,
+    );
 
   if (blob.length === 0)
     return unknownResult(

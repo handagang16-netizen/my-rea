@@ -31,6 +31,7 @@ import { BinaryReader } from "../../domain/binaryContainer.js";
 import {
   decompressKayGlobalPrefix,
   firstRecordParses,
+  walkNuitkaMemberStream,
 } from "../../domain/nuitka/NuitkaKaxKayStreamParser.js";
 import { parseNuitkaPayloadHeader } from "../../domain/nuitka/NuitkaPayloadHeaderParser.js";
 import {
@@ -142,16 +143,24 @@ export interface NuitkaCarrierLocatorOptions {
   readonly memberCount?: number;
 }
 
+const DEFAULT_METADATA_READ_BYTES = 64 * 1024 * 1024;
+
 /**
  * One shared allowance for every decompression during recognition. Rejected
  * candidates spend from it too, so the caller's `expanded_bytes` binds the
- * inflate itself and not only the verdict after it.
+ * inflate itself and not only the verdict after it. Candidate record walks
+ * share a second allowance sized by the same `metadata_read_bytes` budget:
+ * a rejected `KAX`-shaped site must not walk the remaining section again
+ * without bound, or repeated record-shaped names would make recognition
+ * quadratic.
  */
 interface RecognitionLedger {
   readonly options: NuitkaCarrierLocatorOptions;
   expandedUsed: number;
   /** The first allowance that ended an admission before it was decided. */
   stop: NuitkaLocatorLimit | null;
+  /** Aggregate bytes every candidate record walk may examine. */
+  readonly candidateWalk: { remainingBytes: number };
 }
 
 const beginRecognition = (
@@ -160,6 +169,9 @@ const beginRecognition = (
   options: options ?? {},
   expandedUsed: 0,
   stop: null,
+  candidateWalk: {
+    remainingBytes: options?.metadataReadBytes ?? DEFAULT_METADATA_READ_BYTES,
+  },
 });
 
 /** What one recognition run shares: the image under examination, the ledger
@@ -204,18 +216,13 @@ const CARRIER_MAGIC_BYTES = KAX_MAGIC.length;
 /** Debug TOC builds prefix the head with this marker; it is scanned like a
  * magic because a release TOC payload has no magic at all. */
 const TOC_DEBUG_MAGIC = Buffer.from("KAYKAY!\0", "latin1");
-const NAME_CHAR_LIMIT = 4096;
 const RESOURCE_ID_NUITKA_PAYLOAD = 27;
 const SCAN_WINDOW_BYTES = 4096;
 // The overlap must cover the widest scanned token (the 8-byte TOC head)
 // so a token crossing a window boundary is still seen whole.
 const SCAN_OVERLAP_BYTES = TOC_DEBUG_MAGIC.length - 1;
-const DEFAULT_METADATA_READ_BYTES = 64 * 1024 * 1024;
-const POSIX_FLAG_MASK = 0b11;
-const POSIX_SYMLINK_FLAG = 0b10;
 const RESOURCE_TRAILER_BYTES = 8;
 const U64_BYTES = 8;
-const U32_BYTES = 4;
 const DIALECTS = ["posix", "windows"] as const;
 type Dialect = (typeof DIALECTS)[number];
 const CRC_MODES = [false, true] as const;
@@ -268,11 +275,6 @@ const ELF_CARRIER_SECTIONS: readonly string[] = [".rodata"];
 const MACHO_CARRIER_SECTIONS: readonly string[] = ["__const"];
 const CERTIFICATE_DIRECTORY_INDEX = 4;
 const CERTIFICATE_ALIGN = 8;
-
-interface NameRead {
-  readonly empty: boolean;
-  readonly next: number;
-}
 
 /** A byte range in which magic sites may become carrier candidates; the
  * payload ends at `endOffset` (exclusive), bounded by the owning structure. */
@@ -365,77 +367,36 @@ const tocAdmissionAt = (
   };
 };
 
-/** Narrow (POSIX) or UTF-16LE (Windows) name up to its NUL terminator. */
-const readName = (
-  bytes: Buffer,
-  at: number,
-  end: number,
-  dialect: Dialect,
-): NameRead | undefined => {
-  if (at >= end) return undefined;
-  if (dialect === "windows") {
-    let units = 0;
-    let cursor = at;
-    while (cursor + 2 <= end) {
-      if (new BinaryReader(bytes, true, "nuitka").u16(cursor) === 0)
-        return { empty: units === 0, next: cursor + 2 };
-      units += 1;
-      cursor += 2;
-      if (units > NAME_CHAR_LIMIT) return undefined;
-    }
-    return undefined;
-  }
-  const nul = bytes.indexOf(0, at);
-  if (nul < 0 || nul >= end || nul - at > NAME_CHAR_LIMIT) return undefined;
-  return { empty: nul === at, next: nul + 1 };
-};
-
 /**
- * One KAX-plaintext / KAY-per-file record walk up to the empty-name
- * terminator; CRC presence is ambiguous at admission, so both interpretations
- * are tried by the caller and either complete parse counts as consistent.
- * Returns the cursor just past the terminator, or `null` when no reading
- * parses; closed carriers use the cursor for trailing-byte accounting.
+ * One shared structural walk for carrier identification. The domain framing
+ * owns every record shape, symlink and per-file included; a shared byte
+ * allowance bounds all rejected candidates in one recognition call, so
+ * repeated record-shaped names cannot make recognition quadratic. Returns
+ * the cursor just past the terminator, `malformed`, or `budget`.
  */
-const streamSelfConsistent = (
-  bytes: Buffer,
+const streamWalk = (
+  recognition: Recognition,
   at: number,
   end: number,
   dialect: Dialect,
   withCrc: boolean,
-): number | null => {
-  const reader = new BinaryReader(bytes, true, "nuitka");
-  let cursor = at;
-  let members = 0;
-  for (;;) {
-    const name = readName(bytes, cursor, end, dialect);
-    if (name === undefined) return null;
-    if (name.empty) return members >= 1 ? name.next : null;
-    cursor = name.next;
-    if (dialect === "posix") {
-      if (cursor >= end) return null;
-      const flags = reader.u8(cursor);
-      cursor += 1;
-      if ((flags & ~POSIX_FLAG_MASK) !== 0) return null;
-      if ((flags & POSIX_SYMLINK_FLAG) !== 0) {
-        const target = readName(bytes, cursor, end, "posix");
-        if (target === undefined || target.empty) return null;
-        cursor = target.next;
-        members += 1;
-        continue;
-      }
-    }
-    if (end - cursor < U64_BYTES) return null;
-    const size = reader.word(cursor, 64);
-    cursor += U64_BYTES;
-    if (size > BigInt(end - cursor)) return null;
-    if (withCrc) {
-      if (end - cursor < U32_BYTES) return null;
-      cursor += U32_BYTES;
-    }
-    cursor += Number(size);
-    members += 1;
+  perFile: boolean,
+): { readonly terminatorEnd: number } | "malformed" | "budget" => {
+  const walked = walkNuitkaMemberStream(
+    recognition.image,
+    at,
+    end,
+    { dialect, withCrc, perFile },
+    recognition.ledger.candidateWalk,
+  );
+  if (walked.status === "budget") {
+    if (recognition.ledger.stop === null)
+      recognition.ledger.stop = "artifact_limits.nuitka.metadata_read_bytes";
+    return "budget";
   }
+  return walked.status === "terminated"
+    ? { terminatorEnd: walked.terminatorEnd }
+    : "malformed";
 };
 
 /**
@@ -461,9 +422,7 @@ const kayGlobalSelfConsistent = async (
   const prefix = await decompressKayGlobalPrefix(
     bytes.subarray(at, end),
     (plain) =>
-      DIALECTS.some((dialect) =>
-        CRC_MODES.some((withCrc) => firstRecordParses(plain, dialect, withCrc)),
-      ),
+      DIALECTS.some((dialect) => firstRecordParses(plain, dialect, false)),
     signal,
     // No caller allowance leaves only the fixed format ceiling.
     remaining === undefined ? {} : { maxBytes: remaining },
@@ -472,55 +431,8 @@ const kayGlobalSelfConsistent = async (
   if (prefix.failed !== null || prefix.truncated || prefix.budgetStopped)
     return false;
   return DIALECTS.some((dialect) =>
-    CRC_MODES.some((withCrc) =>
-      firstRecordParses(prefix.plain, dialect, withCrc),
-    ),
+    firstRecordParses(prefix.plain, dialect, false),
   );
-};
-
-const kayPerFileSelfConsistent = (
-  bytes: Buffer,
-  at: number,
-  end: number,
-  dialect: Dialect,
-  withCrc: boolean,
-): number | null => {
-  let cursor = at;
-  let members = 0;
-  for (;;) {
-    const name = readName(bytes, cursor, end, dialect);
-    if (name === undefined) return null;
-    if (name.empty) return members >= 1 ? name.next : null;
-    cursor = name.next;
-    // POSIX per-file records keep the u8 flags byte.
-    if (dialect === "posix") {
-      if (cursor >= end) return null;
-      const flags = new BinaryReader(bytes, true, "nuitka").u8(cursor);
-      if ((flags & ~POSIX_FLAG_MASK) !== 0) return null;
-      cursor += 1;
-    }
-    if (end - cursor < U64_BYTES + U32_BYTES + (withCrc ? U32_BYTES : 0))
-      return null;
-    // Declared size is the decompressed member size and may legitimately
-    // exceed the carrier remainder; the stored advance is bounded
-    // by the archive_size frame check below.
-    const size = new BinaryReader(bytes, true, "nuitka").word(cursor, 64);
-    if (size > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-    cursor += U64_BYTES;
-    if (withCrc) cursor += U32_BYTES;
-    const frameBytes = new BinaryReader(bytes, true, "nuitka").u32(cursor);
-    cursor += U32_BYTES;
-    if (
-      frameBytes < ZSTD_FRAME_MAGIC.length ||
-      frameBytes > end - cursor ||
-      !bytes
-        .subarray(cursor, cursor + ZSTD_FRAME_MAGIC.length)
-        .equals(ZSTD_FRAME_MAGIC)
-    )
-      return null;
-    cursor += frameBytes;
-    members += 1;
-  }
 };
 
 const kaySelfConsistent = async (
@@ -528,7 +440,6 @@ const kaySelfConsistent = async (
   at: number,
   end: number,
 ): Promise<{ ok: boolean; streamEnd: number | null }> => {
-  const bytes = recognition.image;
   const stream = at + CARRIER_MAGIC_BYTES;
   const global = await kayGlobalSelfConsistent(recognition, stream, end);
   if (global)
@@ -540,14 +451,19 @@ const kaySelfConsistent = async (
     };
   for (const dialect of DIALECTS)
     for (const withCrc of CRC_MODES) {
-      const endAt = kayPerFileSelfConsistent(
-        bytes,
+      // The per-file frame declaration is part of the domain framing, so a
+      // symlink record is admitted here exactly as the full reader reads it.
+      const walked = streamWalk(
+        recognition,
         stream,
         end,
         dialect,
         withCrc,
+        true,
       );
-      if (endAt !== null) return { ok: true, streamEnd: endAt };
+      if (walked === "budget") return { ok: false, streamEnd: null };
+      if (walked === "malformed") continue;
+      return { ok: true, streamEnd: walked.terminatorEnd };
     }
   return { ok: false, streamEnd: null };
 };
@@ -592,18 +508,29 @@ const payloadSelfConsistent = async (
     let admittedEnd: number | null = null;
     for (const dialect of DIALECTS) {
       for (const withCrc of CRC_MODES) {
-        const endAt = streamSelfConsistent(
-          image,
+        const walked = streamWalk(
+          recognition,
           stream,
           end,
           dialect,
           withCrc,
+          false,
         );
-        if (endAt === null) continue;
+        // An exhausted shared walk allowance leaves the bytes undecided;
+        // the caller reports the metadata_read_bytes limit.
+        if (walked === "budget") return { ok: false, payloadEnd: null };
+        if (walked === "malformed") continue;
         anyParse = true;
-        if (closedTrailingClear(image, candidate.carrier, endAt, end)) {
+        if (
+          closedTrailingClear(
+            image,
+            candidate.carrier,
+            walked.terminatorEnd,
+            end,
+          )
+        ) {
           trailingClear = true;
-          admittedEnd = endAt;
+          admittedEnd = walked.terminatorEnd;
           break;
         }
       }
@@ -786,6 +713,10 @@ const scanCarrierSpans = async (
         break;
       }
       if (nested(hit)) continue;
+      // A rejected stream walk spends the same candidate allowance; once it
+      // is exhausted, later KAX/KAY hits are not examined for free.
+      if (streamHits.has(hit) && ledger.candidateWalk.remainingBytes <= 0)
+        return limitedBy("artifact_limits.nuitka.metadata_read_bytes");
       const streamStop = streamHits.has(hit)
         ? await admitStream(span, hit)
         : null;
