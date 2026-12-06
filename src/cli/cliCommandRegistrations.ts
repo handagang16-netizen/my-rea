@@ -126,6 +126,10 @@ export const CLI_COMMAND_REGISTRATIONS = {
     () => import("./yaraCommands.js"),
     "registerYaraCommands",
   ),
+  capa: cliRegistrarWithEnvironment(
+    () => import("./capaCommands.js"),
+    "registerCapaCommands",
+  ),
   erlang: cliRegistrar(
     () => import("./erlangCommands.js"),
     "registerErlangCommands",
@@ -347,6 +351,7 @@ const CLI_FAMILY_REGISTRATIONS: {
     "vsixPackage",
     "ociImageLayout",
     "yara",
+    "capa",
     "erlang",
     "v8CodeCache",
     "mavenGradleMetadata",
